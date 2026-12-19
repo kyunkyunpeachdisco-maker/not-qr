@@ -12,12 +12,24 @@ pre { white-space: pre-wrap; word-break: break-all; background: #f6f6f6; padding
 <label class="btn">写真を えらぶ<input type="file" id="f" hidden></label>
 <p><button id="copy" hidden>結果を コピー</button></p>
 <pre id="out"></pre>
-<script src="js/common.js?v=shirabe1"></script>
-<script src="js/jumon-core.js?v=shirabe1"></script>
-<script src="js/frame-core.js?v=shirabe1"></script>
+<script src="js/common.js?v=shirabe2"></script>
+<script src="js/jumon-core.js?v=shirabe2"></script>
+<script src="js/frame-core.js?v=shirabe2"></script>
 <script>
 // LINE で読めなかった実物(鳥獣戯画、1250×1600 で作ったもの)の、帯の絵の正しい並び
 const EXPECT = [175,103,213,5,142,103,85,169,237,120,98,165,232,55,106,210,17,90,154,205,73,73,175,180,39,115,169,239,53,45,213,24,69,129,212,10,69,135,174,104,33,248,139,71,3,190,122,54,50,32,134,222,128,193,206,83,207,212,193,102,175,30,136,17];
+// 前の読み方の 照らし合わせ用の見本(1つずつ描いて、ブラウザの描画で 32×32 に縮める)
+async function oldTemplates(key) {
+  const sprites = await loadEmaki(key), C = 128, one = document.createElement('canvas'); one.width = C; one.height = C;
+  const ox = one.getContext('2d'), atlas = document.createElement('canvas'); atlas.width = FEAT; atlas.height = FEAT * 256;
+  const ax = atlas.getContext('2d', { willReadFrequently: true });
+  for (let sym = 0; sym < 256; sym++) {
+    ox.fillStyle = DESIGNS[key].bg; ox.fillRect(0, 0, C, C);
+    drawMotif(ox, sprites, C / 2, C / 2, C, sym);
+    ax.drawImage(one, 0, 0, C, C, 0, sym * FEAT, FEAT, FEAT);
+  }
+  return features(ax.getImageData(0, 0, FEAT, FEAT * 256).data, 256);
+}
 const out = document.getElementById('out'), lines = [];
 const log = (s) => { lines.push(s); out.textContent = lines.join('\n'); };
 const errText = (e) => (e && (e.name + ': ' + e.message)) || String(e);
@@ -50,15 +62,16 @@ document.getElementById('f').addEventListener('change', async (ev) => {
     const j = await readJumonImage(img); if (!j) return '見つからない';
     const r = await jumonDecode(j); return `文字 ${j.length}個 → ${r.error ? 'じゅもんではない' : 'じゅもんとして読めた'}`;
   });
-  await step('絵巻の照らし合わせ(1250×1600・帯0.08)', async () => {
-    const tpl = await getEmakiTemplates('chojugiga'), { L, n, nsym } = emakiCode(1250, 1600, 0.08 * 1250, 24);
-    const got = cellFeatures(img, L.cells.slice(0, n), L.C, img.width / 1250).map((f) => bestSym(f, tpl));
+  // 前の読み方(切りだしと縮小を ブラウザの描画に まかせる)と、新しい読み方(自分で計算する)を くらべる
+  const check = (label, feats, tpl) => step(label, async () => {
+    const { n, nsym } = emakiCode(1250, 1600, 0.08 * 1250, 24), got = feats.map((f) => bestSym(f, tpl));
     const wrong = got.filter((g, i) => g[0] !== EXPECT[i]).length, minS = Math.min(...got.map((g) => g[1]));
-    const probeF = cellFeatures(img, emakiCode(img.width, img.height, 0.08 * Math.min(img.width, img.height), 24).L.cells.slice(0, 16), emakiCode(img.width, img.height, 0.08 * Math.min(img.width, img.height), 24).L.C, 1);
-    const rough = roughScore(probeF, tpl), probe = probeF.map((f) => bestSym(f, tpl)[1]).reduce((a, b) => a + b, 0) / 16;
     let rs = 'ok'; try { rsDecode(got.map((g, i) => g[0] ^ (maskVal(i) & 255)), nsym); } catch (e) { rs = errText(e); }
-    return `まちがい ${wrong}/${n}(直せるのは ${nsym >> 1} まで)、いちばん低い一致 ${minS.toFixed(2)}、ざっと ${rough.toFixed(3)}、16個 ${probe.toFixed(3)}、誤り訂正 ${rs}`;
+    return `まちがい ${wrong}/${n}(直せるのは ${nsym >> 1} まで)、いちばん低い一致 ${minS.toFixed(2)}、誤り訂正 ${rs}`;
   });
+  const { L, n } = emakiCode(1250, 1600, 0.08 * 1250, 24), cells = L.cells.slice(0, n), s = img.width / 1250;
+  await check('照らし合わせ(前の読み方)', cellFeaturesByCanvas(img, cells, L.C, s), await oldTemplates('chojugiga'));
+  await check('照らし合わせ(新しい読み方)', cellFeatures(img, cells, L.C, s), await getEmakiTemplates('chojugiga'));
   await step('絵巻として', async () => { const r = await readEmaki(img); return r ? r.text : '読めない'; });
   await step('フレームとして(ふっかつと同じ)', async () => { const r = await readFrame(img); return r ? r.text : '読めない'; });
   log('おわり');

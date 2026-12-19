@@ -181,31 +181,32 @@ const templateCache = {};
 function paradeTemplates(designKey) {
   if (templateCache[designKey]) return templateCache[designKey];
   const P = 96, big = document.createElement('canvas'); big.width = P; big.height = P;
-  const bx = big.getContext('2d');
-  const atlas = document.createElement('canvas'); atlas.width = TILE_PX; atlas.height = TILE_PX * 32;
-  const ax = atlas.getContext('2d', { willReadFrequently: true });
+  const bx = big.getContext('2d', { willReadFrequently: true });
+  const buf = new Float32Array(TILE_PX * TILE_PX * 4 * 32);
   for (let flip = 0; flip < 2; flip++) for (let sym = 0; sym < 16; sym++) {
     bx.fillStyle = DESIGNS[designKey].bg; bx.fillRect(0, 0, P, P);
     drawTile(bx, designKey, sym, !!flip, 0, 0, P);
-    ax.drawImage(big, 0, 0, P, P, 0, (flip * 16 + sym) * TILE_PX, TILE_PX, TILE_PX);
+    sampleBox({ W: P, H: P, d: bx.getImageData(0, 0, P, P).data }, 0, 0, P, P, buf, (flip * 16 + sym) * TILE_PX * TILE_PX * 4, TILE_PX);
   }
-  const f = tileFeatures(ax.getImageData(0, 0, TILE_PX, TILE_PX * 32).data, 32);
+  const f = tileFeatures(buf, 32);
   return (templateCache[designKey] = [f.slice(0, 16), f.slice(16)]);
 }
 function paradeTileFeatures(img, slots, uw, uh) {
-  const atlas = document.createElement('canvas'); atlas.width = TILE_PX; atlas.height = TILE_PX * slots.length;
-  const ax = atlas.getContext('2d', { willReadFrequently: true });
-  ax.imageSmoothingQuality = 'high';
-  slots.forEach((s, i) => drawCrop(ax, img, s.x * uw, s.y * uh, uw, uh, 0, i * TILE_PX, TILE_PX, TILE_PX));
-  return tileFeatures(ax.getImageData(0, 0, TILE_PX, TILE_PX * slots.length).data, slots.length);
+  const p = imagePixels(img), buf = new Float32Array(TILE_PX * TILE_PX * 4 * slots.length);
+  slots.forEach((s, i) => sampleBox(p, s.x * uw, s.y * uh, uw, uh, buf, i * TILE_PX * TILE_PX * 4, TILE_PX));
+  return tileFeatures(buf, slots.length);
 }
 function classifyParade(feats, slots, designKey) {
   const tpl = paradeTemplates(designKey);
   return feats.map((f, i) => {
     const set = tpl[slots[i].flip ? 1 : 0];
-    let best = 0, bestScore = -Infinity;
-    for (let s = 0; s < 16; s++) { let sc = 0; const t = set[s]; for (let k = 0; k < f.length; k++) sc += f[k] * t[k]; if (sc > bestScore) { bestScore = sc; best = s; } }
-    return best;
+    let best = 0, bestScore = -Infinity, second = -Infinity;
+    for (let s = 0; s < 16; s++) {
+      let sc = 0; const t = set[s];
+      for (let k = 0; k < f.length; k++) sc += f[k] * t[k];
+      if (sc > bestScore) { second = bestScore; bestScore = sc; best = s; } else if (sc > second) second = sc;
+    }
+    return [best, bestScore, second];
   });
 }
 
@@ -458,15 +459,15 @@ async function getEmakiTemplates(key) {
   if (emakiTemplates[key]) return emakiTemplates[key];
   const sprites = await loadEmaki(key), C = 128;
   const one = document.createElement('canvas'); one.width = C; one.height = C;
-  const ox = one.getContext('2d');
-  const atlas = document.createElement('canvas'); atlas.width = FEAT; atlas.height = FEAT * 256;
-  const ax = atlas.getContext('2d', { willReadFrequently: true });
+  const ox = one.getContext('2d', { willReadFrequently: true });
+  const buf = new Float32Array(FEAT * FEAT * 4 * 256);
   for (let sym = 0; sym < 256; sym++) {
     ox.fillStyle = DESIGNS[key].bg; ox.fillRect(0, 0, C, C);
     drawMotif(ox, sprites, C / 2, C / 2, C, sym);
-    ax.drawImage(one, 0, 0, C, C, 0, sym * FEAT, FEAT, FEAT);
+    // 縮めるのは 読むときと同じ計算で(端末の 縮め方の ちがいを 持ちこまない)
+    sampleBox({ W: C, H: C, d: ox.getImageData(0, 0, C, C).data }, 0, 0, C, C, buf, sym * FEAT * FEAT * 4, FEAT);
   }
-  return (emakiTemplates[key] = features(ax.getImageData(0, 0, FEAT, FEAT * 256).data, 256));
+  return (emakiTemplates[key] = features(buf, 256));
 }
 const FEAT_S = 12;
 // 32×32の色の特徴から 12×12の白黒の 粗い特徴を作る(ざっと くらべる用)
@@ -486,10 +487,21 @@ function roughScore(feats, tpl) {
   for (const f of feats) { const g = smallFeature(f); let best = -Infinity; for (const t of st) { let sc = 0; for (let k = 0; k < g.length; k++) sc += g[k] * t[k]; if (sc > best) best = sc; } sum += best; }
   return sum / feats.length;
 }
+// [いちばん近い記号, その近さ, 2番めの近さ, 粗い特徴での いちばんの近さ]。
+// 256通りを 全部 細かく くらべると 遅いので、粗い特徴で 近い順に 12個まで しぼってから 細かく くらべる
+const SHORTLIST = 12;
+const rough256 = new Float32Array(256), order256 = Array.from({ length: 256 }, (_, i) => i);
 function bestSym(f, tpl) {
-  let best = 0, bestScore = -Infinity;
-  for (let s = 0; s < 256; s++) { let sc = 0; const t = tpl[s]; for (let k = 0; k < f.length; k++) sc += f[k] * t[k]; if (sc > bestScore) { bestScore = sc; best = s; } }
-  return [best, bestScore];
+  const st = smallOf(tpl), g = smallFeature(f);
+  for (let s = 0; s < 256; s++) { const t = st[s]; let v = 0; for (let k = 0; k < g.length; k++) v += g[k] * t[k]; rough256[s] = v; }
+  const cand = order256.slice().sort((a, b) => rough256[b] - rough256[a]).slice(0, SHORTLIST);
+  let best = 0, bestScore = -Infinity, second = -Infinity;
+  for (const s of cand) {
+    let sc = 0; const t = tpl[s];
+    for (let k = 0; k < f.length; k++) sc += f[k] * t[k];
+    if (sc > bestScore) { second = bestScore; bestScore = sc; best = s; } else if (sc > second) second = sc;
+  }
+  return [best, bestScore, second, rough256[cand[0]]];
 }
 // 縮める前の 元の大きさの候補(作るときは 長い辺1600px、動画は1280px)。縮めると 幅・高さが整数に丸められ、
 // 帯の境目にある絵の 内か外かの判定が ずれることがあるので、元の大きさで 並べ方を計算してから 縮めた画像の上で読む
@@ -502,8 +514,58 @@ function* originalSizes(W, H) {
     for (const d of [0, -1, 1, -2, 2]) yield W >= H ? [S, Math.round(H * k) + d] : [Math.round(W * k) + d, S];
   }
 }
-// cells の位置(元の大きさの座標)を 倍率 s で 縮めた画像から 切りだして 特徴にする
-function cellFeatures(img, cells, C, s) {
+// 画像の画素を、拡大・縮小せずに そのまま取りだす。
+// 一部を切りだして縮めながら描く処理は 端末によって結果が少しずつ ちがい、iPhone の Safari では 照らし合わせが
+// 大きく ずれて 読めなかった(#57)。なので 切りだしと縮小は sampleBox で 自分で計算する
+const pixelCache = new WeakMap();
+function imagePixels(img) {
+  let p = pixelCache.get(img);
+  if (!p) {
+    const W = img.width, H = img.height, c = document.createElement('canvas'); c.width = W; c.height = H;
+    const x = c.getContext('2d', { willReadFrequently: true }); x.drawImage(img, 0, 0);
+    p = { W, H, d: x.getImageData(0, 0, W, H).data }; pixelCache.set(img, p);
+  }
+  return p;
+}
+// 縮めた先の1画素が、元の どの画素に どれだけの割合で かかるか
+function boxWeights(s0, len, n) {
+  const out = [], step = len / n;
+  for (let i = 0; i < n; i++) {
+    const a = s0 + i * step, b = a + step, idx = [], w = [];
+    for (let k = Math.floor(a); k < b; k++) { const ww = Math.min(b, k + 1) - Math.max(a, k); if (ww > 1e-9) { idx.push(k); w.push(ww / step); } }
+    out.push({ idx, w });
+  }
+  return out;
+}
+// p の (sx, sy, sw, sh) を F×F に 面積の平均で縮めて out[off…] に RGBA で書く。画像の外は 灰色(128)
+function sampleBox(p, sx, sy, sw, sh, out, off, F) {
+  const cols = boxWeights(sx, sw, F), rows = boxWeights(sy, sh, F), d = p.d, W = p.W, H = p.H;
+  for (let v = 0; v < F; v++) {
+    const R = rows[v];
+    for (let u = 0; u < F; u++) {
+      const Cw = cols[u];
+      let r = 0, g = 0, b = 0;
+      for (let a = 0; a < R.idx.length; a++) {
+        const y = R.idx[a];
+        for (let c = 0; c < Cw.idx.length; c++) {
+          const x = Cw.idx[c], w = R.w[a] * Cw.w[c];
+          if (x < 0 || y < 0 || x >= W || y >= H) { r += 128 * w; g += 128 * w; b += 128 * w; continue; }
+          const i = (y * W + x) * 4;
+          r += d[i] * w; g += d[i + 1] * w; b += d[i + 2] * w;
+        }
+      }
+      const o = off + (v * F + u) * 4;
+      out[o] = r; out[o + 1] = g; out[o + 2] = b; out[o + 3] = 255;
+    }
+  }
+}
+// cells の位置(元の大きさの座標)を 倍率 s で 縮めた画像から 切りだして 特徴にする。dx・dy は 切りだす位置の ずらし(画素)
+function cellFeatures(img, cells, C, s, dx = 0, dy = 0) {
+  const p = imagePixels(img), cs = C * s, buf = new Float32Array(FEAT * FEAT * 4 * cells.length);
+  cells.forEach((cell, i) => sampleBox(p, cell.x * s - cs / 2 + dx, cell.y * s - cs / 2 + dy, cs, cs, buf, i * FEAT * FEAT * 4, FEAT));
+  return features(buf, cells.length);
+}
+function cellFeaturesByCanvas(img, cells, C, s) {
   const atlas = document.createElement('canvas'); atlas.width = FEAT; atlas.height = FEAT * cells.length;
   const ax = atlas.getContext('2d', { willReadFrequently: true });
   ax.imageSmoothingQuality = 'high';
@@ -511,27 +573,98 @@ function cellFeatures(img, cells, C, s) {
   cells.forEach((cell, i) => drawCrop(ax, img, (cell.x - C / 2) * s, (cell.y - C / 2) * s, C * s, C * s, 0, i * FEAT, FEAT, FEAT));
   return features(ax.getImageData(0, 0, FEAT, FEAT * cells.length).data, cells.length);
 }
+// 読みに自信のない絵から順に「不明」にして、誤り訂正で埋める。まず 不明なしで ためす。
+// 不明は 誤りの半分の手間で直せるが、直す力を 使いきると まちがった答えが出やすいので、4つぶんは 残す
+function* erasureSets(ranked, nsym) {
+  yield [];
+  const order = ranked.map((r, i) => [r[1] - r[2], i]).sort((a, b) => a[0] - b[0]).map((a) => a[1]);
+  for (let k = 2; k <= nsym - 4; k += 2) yield order.slice(0, k);
+}
+// ranked = 絵ごとの [いちばん近い記号, その近さ, 2番めの近さ]
+// strict: 「不明」を使わずに読む(作るときの たしかめ用。読むときの余力を 残すため)
+async function decodeRanked(ranked, nsym, cap, strict) {
+  const code = ranked.map((r, i) => r[0] ^ (maskVal(i) & 255));
+  for (const er of strict ? [[]] : erasureSets(ranked, nsym)) {
+    try {
+      const [x0, y0, x1, y1, len, ...rest] = rsDecode(code, nsym, er), win = { x0, y0, x1, y1 };
+      if (!validWin(win) || len < 1 || len > cap) continue;
+      return { win, text: await unpackText(rest.slice(0, len)) };
+    } catch (e) {}
+  }
+  return null;
+}
+// 絵の位置が 全体に少し ずれていても 読めるように、帯の全体から選んだ16個が いちばん よく合う ずらし方を さがす。
+// 粗く さがしてから、いちばん よかった まわりを 細かく さがす
+function bestShift(img, cells, C, tpl) {
+  const pick = Array.from({ length: 16 }, (_, i) => cells[Math.floor((i * cells.length) / 16)]), st = smallOf(tpl), seen = new Map();
+  const score = (dx, dy) => {
+    const k = `${dx.toFixed(2)},${dy.toFixed(2)}`;
+    if (!seen.has(k)) {
+      let sum = 0;
+      for (const f of cellFeatures(img, pick, C, 1, dx, dy)) {
+        const g = smallFeature(f); let best = -Infinity;
+        for (const t of st) { let sc = 0; for (let q = 0; q < g.length; q++) sc += g[q] * t[q]; if (sc > best) best = sc; }
+        sum += best;
+      }
+      seen.set(k, { dx, dy, sc: sum / 16 });
+    }
+    return seen.get(k);
+  };
+  const big = C * 0.05, small = C * 0.025;
+  let top = { sc: -Infinity };
+  for (let iy = -3; iy <= 3; iy++) for (let ix = -3; ix <= 3; ix++) { const r = score(ix * big, iy * big); if (r.sc > top.sc) top = r; }
+  for (let iy = -1; iy <= 1; iy++) for (let ix = -1; ix <= 1; ix++) score(top.dx + ix * small, top.dy + iy * small);
+  return [...seen.values()].sort((a, b) => b.sc - a.sc).slice(0, 1);
+}
 async function readEmaki(img, hint) {
-  const W = img.width, H = img.height;
+  const W = img.width, H = img.height, cands = [];
+  // 帯の太さが ちがっても、絵の並びは 同じ網目の一部なので、一度 照らし合わせた絵は 覚えておいて 使いまわす
+  const memo = new Map();
+  // 元の大きさの候補どうしでは 絵の位置が ほとんど ちがわないので、画像の上の位置(半画素単位)で 覚える
+  const rankedOf = (c, W0, H0, L, n, dx, dy) => {
+    const mk = `${c.key},${dx},${dy}`, s = W / W0;
+    if (!memo.has(mk)) memo.set(mk, new Map());
+    const m = memo.get(mk), cells = L.cells.slice(0, n), id = (q) => `${Math.round(q.x * s * 2)},${Math.round(q.y * s * 2)},${Math.round(L.C * s * 2)}`, need = cells.filter((q) => !m.has(id(q)));
+    if (need.length) cellFeatures(img, need, L.C, W / W0, dx, dy).forEach((f, i) => m.set(id(need[i]), bestSym(f, c.tpl)));
+    return cells.map((q) => m.get(id(q)));
+  };
+  const mean = (rs, k) => rs.reduce((a, r) => a + r[k], 0) / rs.length;
   for (const band of hint ? [hint.band] : BAND_STEPS) for (const nx of hint ? [hint.nx] : EMAKI_NX) {
     const probeL = emakiCode(W, H, band * Math.min(W, H), nx).L;
     if (probeL.cells.length < 16) continue;
     // まず16個だけ、粗い特徴で ざっと くらべ、そのあと 細かく くらべる。似ていなければ この並べ方・この絵巻ではない
-    const probeF = cellFeatures(img, probeL.cells.slice(0, 16), probeL.C, 1);
     for (const key of hint ? [hint.key] : Object.keys(EMAKI)) {
-      const tpl = await getEmakiTemplates(key);
-      if (!hint && roughScore(probeF, tpl) < 0.6) continue;
-      if (probeF.map((f) => bestSym(f, tpl)[1]).reduce((a, b) => a + b, 0) / 16 < 0.75) continue;
-      for (const [W0, H0] of originalSizes(W, H)) {
-        const { L, n, nsym, cap } = emakiCode(W0, H0, band * Math.min(W0, H0), nx);
-        if (cap < 1) continue;
-        const code = cellFeatures(img, L.cells.slice(0, n), L.C, W / W0).map((f, i) => bestSym(f, tpl)[0] ^ (maskVal(i) & 255));
-        try {
-          const [x0, y0, x1, y1, len, ...rest] = rsDecode(code, nsym), win = { x0, y0, x1, y1 };
-          if (!validWin(win) || len < 1 || len > cap) continue;
-          return { kind: 'emaki', W, H, win, text: await unpackText(rest.slice(0, len)) };
-        } catch (e) {}
-      }
+      const c = { band, nx, key, tpl: await getEmakiTemplates(key) }, rs = rankedOf(c, W, H, probeL, 16, 0, 0);
+      if (!hint && mean(rs, 3) < 0.6) continue;
+      if ((c.probe = mean(rs, 1)) >= 0.6) cands.push(c);
+    }
+  }
+  // よく合った並べ方から 読む
+  cands.sort((a, b) => b.probe - a.probe);
+  const tryAt = async (c, dx, dy) => {
+    for (const [W0, H0] of originalSizes(W, H)) {
+      const { L, n, nsym, cap } = emakiCode(W0, H0, c.band * Math.min(W0, H0), c.nx);
+      if (cap < 1) continue;
+      const r = await decodeRanked(rankedOf(c, W0, H0, L, n, dx, dy), nsym, cap, hint && hint.strict);
+      if (r) return { kind: 'emaki', W, H, ...r };
+    }
+    return null;
+  };
+  for (const c of cands) { const r = await tryAt(c, 0, 0); if (r) return r; }
+  if (hint && hint.strict) return null;
+  // 読めなければ、絵の位置を ずらして 読みなおす(送るときに 端が切られた、など)。ずらし方は 絵巻と絵の大きさごとに 1回さがす
+  const shifts = new Map();
+  for (const c of cands) {
+    const sk = `${c.nx},${c.key}`;
+    if (!shifts.has(sk)) {
+      if (shifts.size >= 2) continue;
+      const L = emakiCode(W, H, 0.2 * Math.min(W, H), c.nx).L;
+      shifts.set(sk, bestShift(img, L.cells, L.C, c.tpl));
+    }
+    for (const s of shifts.get(sk)) {
+      if (!s.dx && !s.dy) continue;
+      const r = await tryAt(c, s.dx, s.dy);
+      if (r) return r;
     }
   }
   return null;
@@ -649,26 +782,23 @@ async function readCustom(img, hint) {
       return k;
     });
     // 見本を 回したり反転したりして 256通りの 照らし合わせ用の絵を作る
-    const atlas = document.createElement('canvas'); atlas.width = FEAT; atlas.height = FEAT * 256;
-    const ax = atlas.getContext('2d', { willReadFrequently: true });
-    ax.fillStyle = CUSTOM_BG; ax.fillRect(0, 0, FEAT, FEAT * 256); ax.imageSmoothingQuality = 'high';
+    // 1つずつ 大きめに描いてから、読むときと同じ計算で 縮める
+    const S = 128, one = document.createElement('canvas'); one.width = S; one.height = S;
+    const ox = one.getContext('2d', { willReadFrequently: true }), buf = new Float32Array(FEAT * FEAT * 4 * 256);
+    ox.imageSmoothingQuality = 'high';
     for (let sym = 0; sym < 256; sym++) {
-      ax.save(); ax.beginPath(); ax.rect(0, sym * FEAT, FEAT, FEAT); ax.clip();
-      drawCustomMotif(ax, keys, FEAT / 2, sym * FEAT + FEAT / 2, FEAT, sym, true);
-      ax.restore();
+      ox.fillStyle = CUSTOM_BG; ox.fillRect(0, 0, S, S);
+      drawCustomMotif(ox, keys, S / 2, S / 2, S, sym, true);
+      sampleBox({ W: S, H: S, d: ox.getImageData(0, 0, S, S).data }, 0, 0, S, S, buf, sym * FEAT * FEAT * 4, FEAT);
     }
-    const tpl = features(ax.getImageData(0, 0, FEAT, FEAT * 256).data, 256);
+    const tpl = features(buf, 256);
     const pf = cellFeatures(img, probe.L.cells.slice(count, count + 16), probe.L.C, 1);
-    if (pf.map((f) => bestSym(f, tpl)[1]).reduce((a, b) => a + b, 0) / 16 < 0.75) continue;
+    if (pf.map((f) => bestSym(f, tpl)[1]).reduce((a, b) => a + b, 0) / 16 < 0.6) continue;
     for (const [W0, H0] of originalSizes(W, H)) {
       const { L, n, nsym, cap } = customCode(W0, H0, band * Math.min(W0, H0), nx, count);
       if (n < 16 || cap < 1) continue;
-      const code = cellFeatures(img, L.cells.slice(count, count + n), L.C, W / W0).map((f, i) => bestSym(f, tpl)[0] ^ (maskVal(i) & 255));
-      try {
-        const [x0, y0, x1, y1, len, ...rest] = rsDecode(code, nsym), win = { x0, y0, x1, y1 };
-        if (!validWin(win) || len < 1 || len > cap) continue;
-        return { kind: 'emaki', W, H, win, text: await unpackText(rest.slice(0, len)) };
-      } catch (e) {}
+      const r = await decodeRanked(cellFeatures(img, L.cells.slice(count, count + n), L.C, W / W0).map((f) => bestSym(f, tpl)), nsym, cap, hint && hint.strict);
+      if (r) return { kind: 'emaki', W, H, ...r };
     }
   }
   return null;
@@ -704,15 +834,30 @@ async function buildFrame({ text, designKey, photoAspect, outerAspect = null, ba
 }
 
 // 読めたら { text, Wu, Hu, inset }、読めなければ null
-// hint = { kind: 'emaki'|'custom', key, count, band, nx } を渡すと その並べ方だけ読む(作った直後の チェック用)
+// hint = { kind: 'emaki'|'custom', key, count, band, nx, strict } を渡すと その並べ方だけ読む(作った直後の チェック用)
 async function readFrame(img, hint) {
   if (hint && hint.kind === 'emaki') return readEmaki(img, hint);
   if (hint && hint.kind === 'custom') return readCustom(img, hint);
   const W = img.width, H = img.height;
   let px = null;
-  const tryDecode = async (syms, fc, b, Wu, Hu) => {
+  // ranked があれば(パレード)、自信のないキャラを含むバイトを「不明」にしても ためす
+  const tryDecode = async (syms, fc, b, Wu, Hu, ranked) => {
+    const code = fromSymbols(syms, fc.n, b);
+    let sets = [[]];
+    if (ranked && ranked.reduce((a, r) => a + r[1], 0) / ranked.length >= 0.6) {
+      const conf = new Array(fc.n).fill(Infinity);
+      ranked.forEach((r, i) => { const by = (i * b) >> 3; if (by < fc.n) conf[by] = Math.min(conf[by], r[1] - r[2]); });
+      sets = [...erasureSets(conf.map((c) => [0, c, 0]), fc.nsym)];
+    }
+    for (const er of sets) {
+      const r = await tryDecodeCode(code, fc, Wu, Hu, er);
+      if (r) return r;
+    }
+    return null;
+  };
+  const tryDecodeCode = async (code, fc, Wu, Hu, er) => {
     let msg;
-    try { msg = rsDecode(fromSymbols(syms, fc.n, b), fc.nsym); } catch (e) { return null; }
+    try { msg = rsDecode(code, fc.nsym, er); } catch (e) { return null; }
     const [x0, y0, x1, y1, len] = msg, win = { x0, y0, x1, y1 };
     if (validWin(win) && len >= 1 && len <= fc.cap - 3) {
       try { return { text: await unpackText(msg.slice(5, 5 + len)), Wu, Hu, win }; } catch (e) {}
@@ -735,7 +880,8 @@ async function readFrame(img, hint) {
         const feats = paradeTileFeatures(img, fc.slots, uw, uh);
         for (const [key, d] of Object.entries(DESIGNS)) {
           if (d.kind !== 'parade') continue;
-          const r = await tryDecode(classifyParade(feats, fc.slots, key), fc, k.bits, Wu, Hu);
+          const ranked = classifyParade(feats, fc.slots, key);
+          const r = await tryDecode(ranked.map((q) => q[0]), fc, k.bits, Wu, Hu, ranked);
           if (r) return r;
         }
       } else {

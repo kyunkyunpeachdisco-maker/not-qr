@@ -115,8 +115,8 @@
 
 </div>
 
-<script src="js/common.js?v=1.12.8"></script>
-<script src="js/frame-core.js?v=1.12.8"></script>
+<script src="js/common.js?v=1.13.0"></script>
+<script src="js/frame-core.js?v=1.13.0"></script>
 
 <script>
 function choiceGroup(id, entries, initial, onPick) {
@@ -241,18 +241,30 @@ async function doMake() {
   $('make-result').classList.remove('hidden');
   $('preview').scrollIntoView({ behavior: 'smooth', block: 'center' });
 }
-// 約1000pxまで縮めて JPEGにしても 読めるか(LINEなどで 小さくされても 読めるように)
+// LINE などで送っても 読めるか。LINE は 約164万画素(1600×1250 なら 1448×1132)まで縮めて JPEG にしなおす(#57)。
+// それと、約1000pxまで縮めて 強めに圧縮した場合の 2通りで たしかめる。
+// 読むときは 自信のない絵を「不明」にして 埋めたり 位置をずらしたりして 粘るが、ここでは それを使わずに 読めることを求める(余力を残す)
+async function shrunkJpeg(src, k, qs) {
+  const c = document.createElement('canvas');
+  c.width = Math.round(src.width * k); c.height = Math.round(src.height * k);
+  c.getContext('2d').drawImage(src, 0, 0, c.width, c.height);
+  let img = c;
+  for (const q of qs) img = await loadImage(URL.createObjectURL(await toBlob(img instanceof HTMLCanvasElement ? img : toCanvas(img), 'image/jpeg', q)));
+  return img;
+}
+function toCanvas(img) { const c = document.createElement('canvas'); c.width = img.width; c.height = img.height; c.getContext('2d').drawImage(img, 0, 0); return c; }
 async function readableAfterShrink(text) {
   const full = document.createElement('canvas'); full.width = frameImg.width; full.height = frameImg.height;
   composite(full.getContext('2d'), frameImg, frameInfo, media, mediaW, mediaH, { zoom: 1, dx: 0, dy: 0 });
-  const k = Math.min(1, 1000 / Math.max(full.width, full.height)), c = document.createElement('canvas');
-  c.width = Math.round(full.width * k); c.height = Math.round(full.height * k);
-  c.getContext('2d').drawImage(full, 0, 0, c.width, c.height);
   // 絵巻・じぶんの素材は 作った並べ方が わかっているので、その並べ方だけ 読む(すぐ終わる)
-  const d = DESIGNS[design], hint = d.kind === 'emaki' ? { kind: 'emaki', key: design, band: frameInfo.band, nx: frameInfo.nx }
-    : d.kind === 'custom' ? { kind: 'custom', count: customSprites.length, band: frameInfo.band, nx: frameInfo.nx } : null;
-  const r = await readFrame(await loadImage(URL.createObjectURL(await toBlob(c, 'image/jpeg', 0.75))), hint);
-  return !!r && r.text === text;
+  const d = DESIGNS[design], hint = d.kind === 'emaki' ? { kind: 'emaki', key: design, band: frameInfo.band, nx: frameInfo.nx, strict: true }
+    : d.kind === 'custom' ? { kind: 'custom', count: customSprites.length, band: frameInfo.band, nx: frameInfo.nx, strict: true } : null;
+  const area = full.width * full.height;
+  for (const [k, qs] of [[Math.min(1, Math.sqrt(1640000 / area)), [0.8, 0.85]], [Math.min(1, 1000 / Math.max(full.width, full.height)), [0.7]]]) {
+    const r = await readFrame(await shrunkJpeg(full, k, qs), hint);
+    if (!r || r.text !== text) return false;
+  }
+  return true;
 }
 // ゆびで写真を動かす・バーやホイールで大きさを変える
 let drag = null;

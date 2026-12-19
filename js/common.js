@@ -31,16 +31,25 @@ function rsEncode(msg, nsym) {
   return [...msg, ...out.slice(msg.length)];
 }
 // Berlekamp-Massey で誤りの位置、Forney で誤りの値を求める
-function rsDecode(code, nsym) {
-  const msg = [...code];
+// erase: 読みに自信がなく「不明」とした位置。位置が分かっていれば、誤りの半分の手間で直せる(誤り×2 + 不明 ≦ nsym)
+function rsDecode(code, nsym, erase = []) {
+  const msg = [...code], n = msg.length;
   const synd = [0];
   for (let i = 0; i < nsym; i++) synd.push(polyEval(msg, GF_EXP[i]));
   if (synd.every((s) => !s)) return msg.slice(0, -nsym);
+  erase = [...new Set(erase)].filter((p) => p >= 0 && p < n);
+  if (erase.length > nsym) throw new Error('too many erasures');
+  // 不明の位置の分を 取りのぞいた シンドローム(Forney syndromes)で、残りの誤りの位置を探す
+  const fs = [0, ...synd.slice(1)];
+  for (const p of erase) {
+    const x = gfPow(2, n - 1 - p);
+    for (let j = 1; j < fs.length - 1; j++) fs[j] = gfMul(fs[j], x) ^ fs[j + 1];
+  }
   let errLoc = [1], oldLoc = [1];
-  for (let i = 0; i < nsym; i++) {
+  for (let i = 0; i < nsym - erase.length; i++) {
     const K = i + 1;
-    let delta = synd[K];
-    for (let j = 1; j < errLoc.length; j++) delta ^= gfMul(errLoc[errLoc.length - 1 - j], synd[K - j]);
+    let delta = fs[K];
+    for (let j = 1; j < errLoc.length; j++) delta ^= gfMul(errLoc[errLoc.length - 1 - j], fs[K - j]);
     oldLoc = [...oldLoc, 0];
     if (delta) {
       if (oldLoc.length > errLoc.length) { const nl = polyScale(oldLoc, delta); oldLoc = polyScale(errLoc, gfInv(delta)); errLoc = nl; }
@@ -49,11 +58,12 @@ function rsDecode(code, nsym) {
   }
   while (errLoc.length && !errLoc[0]) errLoc.shift();
   const errs = errLoc.length - 1;
-  if (errs * 2 > nsym) throw new Error('too many errors');
-  const rev = [...errLoc].reverse(), pos = [];
-  for (let i = 0; i < msg.length; i++) if (polyEval(rev, gfPow(2, i)) === 0) pos.push(msg.length - 1 - i);
-  if (pos.length !== errs) throw new Error('locate failed');
-  const coefPos = pos.map((p) => msg.length - 1 - p);
+  if (errs * 2 + erase.length > nsym) throw new Error('too many errors');
+  const rev = [...errLoc].reverse(), pos = [...erase];
+  let found = 0;
+  for (let i = 0; i < n; i++) if (polyEval(rev, gfPow(2, i)) === 0) { const p = n - 1 - i; found++; if (!pos.includes(p)) pos.push(p); }
+  if (found !== errs) throw new Error('locate failed');
+  const coefPos = pos.map((p) => n - 1 - p);
   let eLoc = [1];
   for (const c of coefPos) eLoc = polyMul(eLoc, polyAdd([1], [gfPow(2, c), 0]));
   const errEval = polyMul([...synd].reverse(), eLoc).slice(-eLoc.length);
