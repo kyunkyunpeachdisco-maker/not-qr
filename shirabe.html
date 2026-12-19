@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>読みとりの しらべ - not-qr</title>
+<style>
+body { font-family: sans-serif; margin: 16px; line-height: 1.6; }
+button, label.btn { font-size: 16px; padding: 10px 16px; border: 1px solid #888; border-radius: 8px; background: #f4f4f4; display: inline-block; margin: 4px 0; }
+pre { white-space: pre-wrap; word-break: break-all; background: #f6f6f6; padding: 8px; font-size: 13px; }
+</style></head><body>
+<h1 style="font-size:20px">読みとりの しらべ</h1>
+<p>ふっかつで 読めなかった写真を えらぶと、どこで 読めなかったかを しらべて、下に 結果を 出します。写真は この端末の外へは 送りません。</p>
+<label class="btn">写真を えらぶ<input type="file" id="f" hidden></label>
+<p><button id="copy" hidden>結果を コピー</button></p>
+<pre id="out"></pre>
+<script src="js/common.js?v=shirabe1"></script>
+<script src="js/jumon-core.js?v=shirabe1"></script>
+<script src="js/frame-core.js?v=shirabe1"></script>
+<script>
+// LINE で読めなかった実物(鳥獣戯画、1250×1600 で作ったもの)の、帯の絵の正しい並び
+const EXPECT = [175,103,213,5,142,103,85,169,237,120,98,165,232,55,106,210,17,90,154,205,73,73,175,180,39,115,169,239,53,45,213,24,69,129,212,10,69,135,174,104,33,248,139,71,3,190,122,54,50,32,134,222,128,193,206,83,207,212,193,102,175,30,136,17];
+const out = document.getElementById('out'), lines = [];
+const log = (s) => { lines.push(s); out.textContent = lines.join('\n'); };
+const errText = (e) => (e && (e.name + ': ' + e.message)) || String(e);
+async function step(name, fn) {
+  const t = performance.now();
+  try { const r = await fn(); log(`${name}: ${r} (${Math.round(performance.now() - t)}ms)`); return r; }
+  catch (e) { log(`${name}: エラー ${errText(e)} (${Math.round(performance.now() - t)}ms)`); return null; }
+}
+document.getElementById('f').addEventListener('change', async (ev) => {
+  const file = ev.target.files[0]; if (!file) return;
+  lines.length = 0;
+  log('ブラウザ: ' + navigator.userAgent);
+  log(`ファイル: ${file.name} / ${file.type || '(種類なし)'} / ${file.size} バイト`);
+  await step('指紋(SHA-256)', async () => [...new Uint8Array(await crypto.subtle.digest('SHA-256', await file.arrayBuffer()))].map((v) => v.toString(16).padStart(2, '0')).join(''));
+  const img = await step('画像の読みこみ', async () => { const i = await loadImage(file); window._img = i; return `${i.width}×${i.height}`; }) && window._img;
+  if (!img) return;
+  await step('キャンバスの読み返し(灰色)', async () => {
+    const c = document.createElement('canvas'); c.width = 64; c.height = 64; const x = c.getContext('2d');
+    x.fillStyle = '#808080'; x.fillRect(0, 0, 64, 64);
+    const d = x.getImageData(0, 0, 64, 64).data; let off = 0, maxd = 0;
+    for (let i = 0; i < d.length; i += 4) for (let k = 0; k < 3; k++) { const v = Math.abs(d[i + k] - 128); if (v) off++; if (v > maxd) maxd = v; }
+    return `ずれた値 ${off}/${64 * 64 * 3}、最大のずれ ${maxd}`;
+  });
+  await step('キャンバスの読み返し(写真を2回)', async () => {
+    const grab = () => { const c = document.createElement('canvas'); c.width = 200; c.height = 200; const x = c.getContext('2d'); x.drawImage(img, 0, 0, 200, 200, 0, 0, 200, 200); return x.getImageData(0, 0, 200, 200).data; };
+    const a = grab(), b = grab(); let diff = 0; for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) diff++;
+    return `ちがう値 ${diff}/${a.length}、左上の色 ${a[0]},${a[1]},${a[2]}`;
+  });
+  await step('じゅもんの画像として', async () => {
+    const j = await readJumonImage(img); if (!j) return '見つからない';
+    const r = await jumonDecode(j); return `文字 ${j.length}個 → ${r.error ? 'じゅもんではない' : 'じゅもんとして読めた'}`;
+  });
+  await step('絵巻の照らし合わせ(1250×1600・帯0.08)', async () => {
+    const tpl = await getEmakiTemplates('chojugiga'), { L, n, nsym } = emakiCode(1250, 1600, 0.08 * 1250, 24);
+    const got = cellFeatures(img, L.cells.slice(0, n), L.C, img.width / 1250).map((f) => bestSym(f, tpl));
+    const wrong = got.filter((g, i) => g[0] !== EXPECT[i]).length, minS = Math.min(...got.map((g) => g[1]));
+    const probeF = cellFeatures(img, emakiCode(img.width, img.height, 0.08 * Math.min(img.width, img.height), 24).L.cells.slice(0, 16), emakiCode(img.width, img.height, 0.08 * Math.min(img.width, img.height), 24).L.C, 1);
+    const rough = roughScore(probeF, tpl), probe = probeF.map((f) => bestSym(f, tpl)[1]).reduce((a, b) => a + b, 0) / 16;
+    let rs = 'ok'; try { rsDecode(got.map((g, i) => g[0] ^ (maskVal(i) & 255)), nsym); } catch (e) { rs = errText(e); }
+    return `まちがい ${wrong}/${n}(直せるのは ${nsym >> 1} まで)、いちばん低い一致 ${minS.toFixed(2)}、ざっと ${rough.toFixed(3)}、16個 ${probe.toFixed(3)}、誤り訂正 ${rs}`;
+  });
+  await step('絵巻として', async () => { const r = await readEmaki(img); return r ? r.text : '読めない'; });
+  await step('フレームとして(ふっかつと同じ)', async () => { const r = await readFrame(img); return r ? r.text : '読めない'; });
+  log('おわり');
+  document.getElementById('copy').hidden = false;
+});
+document.getElementById('copy').addEventListener('click', async () => {
+  try { await navigator.clipboard.writeText(out.textContent); document.getElementById('copy').textContent = 'コピーしました'; } catch (e) { document.getElementById('copy').textContent = 'コピーできませんでした(長押しで えらんでください)'; }
+});
+</script>
+</body></html>
