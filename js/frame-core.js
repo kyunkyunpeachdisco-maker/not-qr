@@ -565,14 +565,6 @@ function cellFeatures(img, cells, C, s, dx = 0, dy = 0) {
   cells.forEach((cell, i) => sampleBox(p, cell.x * s - cs / 2 + dx, cell.y * s - cs / 2 + dy, cs, cs, buf, i * FEAT * FEAT * 4, FEAT));
   return features(buf, cells.length);
 }
-function cellFeaturesByCanvas(img, cells, C, s) {
-  const atlas = document.createElement('canvas'); atlas.width = FEAT; atlas.height = FEAT * cells.length;
-  const ax = atlas.getContext('2d', { willReadFrequently: true });
-  ax.imageSmoothingQuality = 'high';
-  ax.fillStyle = '#808080'; ax.fillRect(0, 0, FEAT, FEAT * cells.length);
-  cells.forEach((cell, i) => drawCrop(ax, img, (cell.x - C / 2) * s, (cell.y - C / 2) * s, C * s, C * s, 0, i * FEAT, FEAT, FEAT));
-  return features(ax.getImageData(0, 0, FEAT, FEAT * cells.length).data, cells.length);
-}
 // 読みに自信のない絵から順に「不明」にして、誤り訂正で埋める。まず 不明なしで ためす。
 // 不明は 誤りの半分の手間で直せるが、直す力を 使いきると まちがった答えが出やすいので、4つぶんは 残す
 function* erasureSets(ranked, nsym) {
